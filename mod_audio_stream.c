@@ -43,6 +43,44 @@ static switch_bool_t capture_callback(switch_media_bug_t *bug, void *user_data, 
         return stream_frame(bug);
         break;
 
+    case SWITCH_ABC_TYPE_WRITE_REPLACE:
+    {
+        private_t *tech_pvt = (private_t *)user_data;
+        if (tech_pvt && tech_pvt->playbackBuffer)
+        {
+            switch_frame_t *rframe = switch_core_media_bug_get_write_replace_frame(bug);
+            if (rframe && rframe->data && rframe->datalen)
+            {
+                size_t want = rframe->datalen;
+                switch_mutex_lock(tech_pvt->playbackMutex);
+                size_t avail = ringBufferLen(tech_pvt->playbackBuffer);
+
+                /* jitter buffer: chua phat cho toi khi gom du PLAYBACK_PREFILL_BYTES */
+                if (!tech_pvt->playbackActive && avail >= PLAYBACK_PREFILL_BYTES)
+                {
+                    tech_pvt->playbackActive = 1;
+                }
+
+                if (tech_pvt->playbackActive && avail >= want)
+                {
+                    ringBufferGetMultiple(tech_pvt->playbackBuffer, (uint8_t *)rframe->data, want);
+                    switch_mutex_unlock(tech_pvt->playbackMutex);
+                    switch_core_media_bug_set_write_replace_frame(bug, rframe);
+                }
+                else
+                {
+                    /* dang prime, hoac underrun -> de silence di qua, giu nguyen data */
+                    if (tech_pvt->playbackActive && avail == 0)
+                    {
+                        tech_pvt->playbackActive = 0; /* het audio -> re-prime cho luot sau */
+                    }
+                    switch_mutex_unlock(tech_pvt->playbackMutex);
+                }
+            }
+        }
+    }
+    break;
+
     case SWITCH_ABC_TYPE_WRITE:
     default:
         break;
@@ -109,6 +147,7 @@ static switch_status_t start_capture(switch_core_session_t *session,
     }
 
     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "adding bug.\n");
+    flags |= SMBF_WRITE_REPLACE; /* enable gapless bot-audio injection (output) */
     if ((status = switch_core_media_bug_add(session, MY_BUG_NAME, NULL, capture_callback, pUserData, 0, flags, &bug)) != SWITCH_STATUS_SUCCESS)
     {
         return status;

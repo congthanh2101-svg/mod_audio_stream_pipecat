@@ -9,6 +9,7 @@
 #define MAX_SESSION_ID (256)
 #define MAX_WS_URI (4096)
 #define MAX_METADATA_LEN (8192)
+#define PLAYBACK_PREFILL_BYTES 1600 /* jitter buffer: gom ~100ms (8kHz/16-bit) truoc khi phat */
 
 #define EVENT_CONNECT "mod_audio_stream::connect"
 #define EVENT_DISCONNECT "mod_audio_stream::disconnect"
@@ -35,6 +36,12 @@ struct private_data
     char initialMetadata[8192];
     RingBuffer *buffer;
     uint8_t *data;
+    RingBuffer *playbackBuffer;
+    uint8_t *playbackData;
+    switch_mutex_t *playbackMutex;
+    int playbackActive;
+    SpeexResamplerState *playbackResampler;
+    int playbackResamplerInRate;
     int rtp_packets;
 };
 

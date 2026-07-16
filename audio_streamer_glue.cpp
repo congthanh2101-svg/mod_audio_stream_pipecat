@@ -12,14 +12,121 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <iostream>
 #include <stdlib.h>
 
 #include <chrono>
 #include <thread>
+#include "protobuf_audio.h"  // Pipecat protobuf support
 
 #define FRAME_SIZE_8000 320 /* 1000x0.02 (20ms)= 160 x(16bit= 2 bytes) 320 frame size*/
 #define BUFFERIZATION_INTERVAL_MS 500
+#define PLAYBACK_BUFFER_SIZE 65536  /* output ring buffer: 64KB ~= 4s @ 8kHz/16-bit */
+
+/**
+ * PCM → PCMU (G.711 μ-law) encoding
+ * Standard G.711 algorithm for 8kHz 16-bit signed PCM
+ */
+static const int16_t mulaw_table[256] = {
+    -32124,-31100,-30076,-29052,-28028,-27004,-25980,-24956,
+    -23932,-22908,-21884,-20860,-19836,-18812,-17788,-16764,
+    -15996,-15484,-14972,-14460,-13948,-13436,-12924,-12412,
+    -11900,-11388,-10876,-10364, -9852, -9340, -8828, -8316,
+     -7932, -7676, -7420, -7164, -6908, -6652, -6396, -6140,
+     -5884, -5628, -5372, -5116, -4860, -4604, -4348, -4092,
+     -3900, -3772, -3644, -3516, -3388, -3260, -3132, -3004,
+     -2876, -2748, -2620, -2492, -2364, -2236, -2108, -1980,
+     -1884, -1820, -1756, -1692, -1628, -1564, -1500, -1436,
+     -1372, -1308, -1244, -1180, -1116, -1052,  -988,  -924,
+      -876,  -844,  -812,  -780,  -748,  -716,  -684,  -652,
+      -620,  -588,  -556,  -524,  -492,  -460,  -428,  -396,
+      -372,  -356,  -340,  -324,  -308,  -292,  -276,  -260,
+      -244,  -228,  -212,  -196,  -180,  -164,  -148,  -132,
+      -120,  -112,  -104,   -96,   -88,   -80,   -72,   -64,
+       -56,   -48,   -40,   -32,   -24,   -16,    -8,     0,
+     32124, 31100, 30076, 29052, 28028, 27004, 25980, 24956,
+     23932, 22908, 21884, 20860, 19836, 18812, 17788, 16764,
+     15996, 15484, 14972, 14460, 13948, 13436, 12924, 12412,
+     11900, 11388, 10876, 10364,  9852,  9340,  8828,  8316,
+      7932,  7676,  7420,  7164,  6908,  6652,  6396,  6140,
+      5884,  5628,  5372,  5116,  4860,  4604,  4348,  4092,
+      3900,  3772,  3644,  3516,  3388,  3260,  3132,  3004,
+      2876,  2748,  2620,  2492,  2364,  2236,  2108,  1980,
+      1884,  1820,  1756,  1692,  1628,  1564,  1500,  1436,
+      1372,  1308,  1244,  1180,  1116,  1052,   988,   924,
+       876,   844,   812,   780,   748,   716,   684,   652,
+       620,   588,   556,   524,   492,   460,   428,   396,
+       372,   356,   340,   324,   308,   292,   276,   260,
+       244,   228,   212,   196,   180,   164,   148,   132,
+       120,   112,   104,    96,    88,    80,    72,    64,
+        56,    48,    40,    32,    24,    16,     8,     0
+};
+
+static uint8_t encode_pcm_sample_to_mulaw(int16_t pcm) {
+    const int mulaw_bias = 0x84;
+    const int mulaw_clip = 32635;
+
+    // Get sign and magnitude
+    uint8_t sign = (pcm < 0) ? 0x80 : 0x00;
+    if (pcm < 0) pcm = -pcm;
+    if (pcm > mulaw_clip) pcm = mulaw_clip;
+    pcm += mulaw_bias;
+
+    // Find segment
+    int segment = 7;
+    for (int i = 0; i < 8; i++) {
+        if (pcm < (1 << (i + 8))) {
+            segment = i;
+            break;
+        }
+    }
+
+    // Get quantization value
+    uint8_t quantization = (pcm >> (segment + 3)) & 0x0F;
+
+    // Combine sign, segment, and quantization
+    uint8_t mulaw = sign | (segment << 4) | quantization;
+
+    return ~mulaw;  // Invert all bits (G.711 standard)
+}
+
+static size_t encode_pcm_to_pcmu(const uint8_t *pcm_data, size_t pcm_len, uint8_t *pcmu_data) {
+    const int16_t *pcm_samples = (const int16_t *)pcm_data;
+    size_t num_samples = pcm_len / 2;
+
+    for (size_t i = 0; i < num_samples; i++) {
+        pcmu_data[i] = encode_pcm_sample_to_mulaw(pcm_samples[i]);
+    }
+
+    return num_samples;  // PCMU is 1 byte per sample
+}
+
+// Helper function to create WAV header for PCM audio
+static void write_wav_header(std::ofstream &file, uint32_t sample_rate, uint16_t channels, uint32_t data_size) {
+    uint32_t byte_rate = sample_rate * channels * 2; // 16-bit = 2 bytes per sample
+    uint16_t block_align = channels * 2;
+    uint32_t chunk_size = 36 + data_size;
+
+    file.write("RIFF", 4);
+    file.write(reinterpret_cast<const char*>(&chunk_size), 4);
+    file.write("WAVE", 4);
+    file.write("fmt ", 4);
+
+    uint32_t fmt_chunk_size = 16;
+    uint16_t audio_format = 1; // PCM
+    file.write(reinterpret_cast<const char*>(&fmt_chunk_size), 4);
+    file.write(reinterpret_cast<const char*>(&audio_format), 2);
+    file.write(reinterpret_cast<const char*>(&channels), 2);
+    file.write(reinterpret_cast<const char*>(&sample_rate), 4);
+    file.write(reinterpret_cast<const char*>(&byte_rate), 4);
+    file.write(reinterpret_cast<const char*>(&block_align), 2);
+    uint16_t bits_per_sample = 16;
+    file.write(reinterpret_cast<const char*>(&bits_per_sample), 2);
+
+    file.write("data", 4);
+    file.write(reinterpret_cast<const char*>(&data_size), 4);
+}
 
 namespace
 {
@@ -43,9 +150,10 @@ class AudioStreamer : public BaseStreamer
 {
 public:
     AudioStreamer(const char *uuid, const char *wsUri, responseHandler_t callback, int deflate, int heart_beat, const char *initialMeta,
-                  bool globalTrace, bool suppressLog, const char *extra_headers)
+                  bool globalTrace, bool suppressLog, const char *extra_headers, private_t *tech_pvt)
         : m_sessionId(uuid), m_notify(callback), m_initial_meta(initialMeta),
-          m_global_trace(globalTrace), m_suppress_log(suppressLog), m_extra_headers(extra_headers), m_playFile(0)
+          m_global_trace(globalTrace), m_suppress_log(suppressLog), m_extra_headers(extra_headers), m_playFile(0),
+          m_frameBuffer(""), m_frameCount(0), m_bufferSize(5), m_tech_pvt(tech_pvt)  // 5 frames = 200ms (balance latency vs quality)
     {
 
         ix::WebSocketHttpHeaders headers;
@@ -69,6 +177,9 @@ public:
 
         webSocket.setUrl(wsUri);
 
+        // Disable automatic reconnection - if disconnected, stay disconnected
+        webSocket.disableAutomaticReconnection();
+
         // Optional heart beat, sent every xx seconds when there is not any traffic
         // to make sure that load balancers do not kill an idle connection.
         if (heart_beat)
@@ -87,10 +198,136 @@ public:
                                        {
             if (msg->type == ix::WebSocketMessageType::Message)
             {
-                eventCallback(MESSAGE, msg->str.c_str());
+                // Debug: Log ALL messages (first 100, then every 50th)
+                static int msg_count = 0;
+                msg_count++;
+                if (msg_count <= 100 || msg_count % 50 == 0) {
+                    char hex[64] = {0};
+                    size_t hex_len = msg->str.size() > 16 ? 16 : msg->str.size();
+                    for (size_t i = 0; i < hex_len; i++) {
+                        sprintf(hex + i*3, "%02x ", (unsigned char)msg->str[i]);
+                    }
+                    switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+                        "[mod_audio_stream] Message #%d: binary=%d size=%zu first_bytes=[%s]\n",
+                        msg_count, msg->binary, msg->str.size(), hex);
+                }
+
+                // Handle binary messages (protobuf audio from Pipecat)
+                if (msg->binary && !msg->str.empty()) {
+                    const uint8_t *data = (const uint8_t*)msg->str.data();
+
+                    // Try to extract JSON first (field 4, tag 0x22)
+                    char json_buffer[8192];
+                    int json_len = extract_json_from_protobuf(data, msg->str.size(), json_buffer, sizeof(json_buffer));
+
+                    // DEBUG: Log first few extraction attempts
+                    static int extract_count = 0;
+                    if (++extract_count <= 5) {
+                        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+                            "[mod_audio_stream] Extract attempt #%d: first_byte=0x%02x, json_len=%d\n",
+                            extract_count, data[0], json_len);
+                    }
+
+                    if (json_len > 0) {
+                        // This is a JSON/metrics message - LOG ALL JSON!
+                        static int json_count = 0;
+                        ++json_count;
+                        std::string json_preview(json_buffer, json_len > 500 ? 500 : json_len);
+                        if (json_len > 500) json_preview += "...";
+                        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+                            "[mod_audio_stream] *** JSON #%d (size=%d): %s\n",
+                            json_count, json_len, json_preview.c_str());
+                        // Don't process audio for JSON messages
+                    } else {
+                        // Extract raw PCM (field 3) + sample rate (field 4)
+                        uint8_t audio_buffer[65536];
+                        uint32_t in_rate = 0;
+                        int audio_len = extract_audio_from_protobuf(
+                            data,
+                            msg->str.size(),
+                            audio_buffer,
+                            sizeof(audio_buffer),
+                            &in_rate
+                        );
+
+                    if (audio_len > 0) {
+                        // Resample to the 8kHz channel rate with speex (stateful,
+                        // anti-aliased). 8kHz source -> pass through untouched.
+                        uint8_t resampled_buffer[65536];
+                        const char *out_data = (const char *)audio_buffer;
+                        size_t out_len = (size_t)audio_len;
+                        if (m_tech_pvt && in_rate != 8000 && in_rate != 0) {
+                            if (!m_tech_pvt->playbackResampler ||
+                                m_tech_pvt->playbackResamplerInRate != (int)in_rate) {
+                                if (m_tech_pvt->playbackResampler) {
+                                    speex_resampler_destroy(m_tech_pvt->playbackResampler);
+                                }
+                                int sperr = 0;
+                                m_tech_pvt->playbackResampler =
+                                    speex_resampler_init(1, in_rate, 8000, SWITCH_RESAMPLE_QUALITY, &sperr);
+                                m_tech_pvt->playbackResamplerInRate = (int)in_rate;
+                            }
+                            if (m_tech_pvt->playbackResampler) {
+                                spx_uint32_t in_smp  = (spx_uint32_t)(audio_len / 2);
+                                spx_uint32_t out_smp = (spx_uint32_t)(sizeof(resampled_buffer) / 2);
+                                speex_resampler_process_int(m_tech_pvt->playbackResampler, 0,
+                                    (const spx_int16_t *)audio_buffer, &in_smp,
+                                    (spx_int16_t *)resampled_buffer, &out_smp);
+                                out_data = (const char *)resampled_buffer;
+                                out_len  = (size_t)out_smp * 2;
+                            }
+                        }
+
+                        static int audio_frame_count = 0;
+                        if (++audio_frame_count % 50 == 0) {
+                            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+                                "[mod_audio_stream] *** RECEIVED AUDIO FRAME #%d: %d bytes @ %uHz -> %zu bytes @ 8kHz ***\n",
+                                audio_frame_count, audio_len, in_rate, out_len);
+                        }
+
+                        // Gapless playback: push the 8kHz PCM straight into the
+                        // playback ring buffer. The WRITE_REPLACE media bug drains
+                        // it frame-by-frame at the channel's 20ms cadence.
+                        if (m_tech_pvt && m_tech_pvt->playbackBuffer) {
+                            switch_mutex_lock(m_tech_pvt->playbackMutex);
+                            size_t freeSpace = ringBufferFreeSpace(m_tech_pvt->playbackBuffer);
+                            if (freeSpace < out_len) {
+                                // buffer full -> drop oldest audio to bound latency
+                                ringBufferDiscardMultiple(m_tech_pvt->playbackBuffer, out_len - freeSpace);
+                            }
+                            ringBufferAppendMultiple(m_tech_pvt->playbackBuffer,
+                                                     (const uint8_t *)out_data, out_len);
+                            switch_mutex_unlock(m_tech_pvt->playbackMutex);
+                        }
+                        } else {
+                            static int fail_count = 0;
+                            if (++fail_count <= 10) {
+                                switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+                                    "[mod_audio_stream] Failed to extract audio (fail #%d, size=%zu, first_byte=0x%02x)\n",
+                                    fail_count, msg->str.size(), data[0]);
+                            }
+                        }
+                    } // end else (audio extraction)
+                } else {
+                    // Handle text messages (JSON responses, metrics)
+                    // DEBUG: Log first few JSON messages to see what bot sends
+                    static int json_count = 0;
+                    if (++json_count <= 20) {
+                        // Truncate long JSON for logging
+                        std::string json_preview = msg->str.substr(0, 200);
+                        if (msg->str.size() > 200) json_preview += "...";
+                        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+                            "[mod_audio_stream] JSON #%d (size=%zu): %s\n",
+                            json_count, msg->str.size(), json_preview.c_str());
+                    }
+                    eventCallback(MESSAGE, msg->str.c_str());
+                }
 
             } else if (msg->type == ix::WebSocketMessageType::Open)
             {
+                switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+                    "[mod_audio_stream] *** WebSocket CONNECTED ***\n");
+
                 cJSON *root;
                 root = cJSON_CreateObject();
                 cJSON_AddStringToObject(root, "status", "connected");
@@ -227,6 +464,11 @@ public:
                     auto it = sampleRateMap.find(sampleRate);
                     fileType = (it != sampleRateMap.end()) ? it->second : "";
                 }
+                else if (0 == strcmp(jsAudioDataType, "pcmu"))
+                {
+                    // PCMU (G.711 μ-law) - native format for FreeSWITCH
+                    fileType = ".PCMU";
+                }
                 else if (0 == strcmp(jsAudioDataType, "wav"))
                 {
                     fileType = ".wav";
@@ -239,16 +481,47 @@ public:
 
                 if (jsonAudio && jsonAudio->valuestring != nullptr && !fileType.empty())
                 {
-                    char filePath[256];
                     std::string rawAudio = base64_decode(jsonAudio->valuestring);
-                    switch_snprintf(filePath, 256, "%s%s%s_%d.tmp%s", SWITCH_GLOBAL_dirs.temp_dir,
-                                    SWITCH_PATH_SEPARATOR, m_sessionId.c_str(), m_playFile++, fileType.c_str());
-                    std::ofstream fstream(filePath, std::ofstream::binary);
-                    fstream << rawAudio;
-                    fstream.close();
-                    m_Files.insert(filePath);
-                    jsonFile = cJSON_CreateString(filePath);
-                    cJSON_AddItemToObject(jsonData, "file", jsonFile);
+
+                    // BUFFERING: Accumulate frames before playback
+                    m_frameBuffer += rawAudio;
+                    m_frameCount++;
+
+                    // Only create file and play when buffer is full
+                    if (m_frameCount >= m_bufferSize)
+                    {
+                        char filePath[256];
+                        switch_snprintf(filePath, 256, "%s%s%s_%d.tmp%s", SWITCH_GLOBAL_dirs.temp_dir,
+                                        SWITCH_PATH_SEPARATOR, m_sessionId.c_str(), m_playFile++, fileType.c_str());
+                        std::ofstream fstream(filePath, std::ofstream::binary);
+
+                        // Write WAV header if fileType is .wav
+                        if (fileType == ".wav") {
+                            write_wav_header(fstream, sampleRate, 1, m_frameBuffer.size());
+                        }
+
+                        fstream << m_frameBuffer;
+                        fstream.close();
+                        m_Files.insert(filePath);
+                        jsonFile = cJSON_CreateString(filePath);
+                        cJSON_AddItemToObject(jsonData, "file", jsonFile);
+
+                        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+                                        "(%s) Buffered %d frames (%zu bytes) -> %s\n",
+                                        m_sessionId.c_str(), m_frameCount, m_frameBuffer.size(), filePath);
+
+                        // Reset buffer
+                        m_frameBuffer.clear();
+                        m_frameCount = 0;
+                    }
+                    else
+                    {
+                        // Still buffering, don't play yet
+                        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+                                        "(%s) Buffering frame %d/%d (%zu bytes total)\n",
+                                        m_sessionId.c_str(), m_frameCount, m_bufferSize, m_frameBuffer.size());
+                        status = SWITCH_TRUE;
+                    }
                 }
 
                 if (jsonFile)
@@ -257,6 +530,44 @@ public:
                     m_notify(session, EVENT_PLAY, jsonString);
                     message.assign(jsonString);
                     free(jsonString);
+
+                    // AUTO-PLAY: Trigger playback using uuid_broadcast
+                    if (session && jsonFile->valuestring != nullptr)
+                    {
+                        const char *file_path = jsonFile->valuestring;
+
+                        // LOG: File details before playing
+                        struct stat st;
+                        if (stat(file_path, &st) == 0) {
+                            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+                                            "(%s) >>> Playing buffered audio: %s (size: %ld bytes, %d frames)\n",
+                                            m_sessionId.c_str(), file_path, st.st_size, m_bufferSize);
+                        } else {
+                            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
+                                            "(%s) >>> File NOT FOUND: %s\n",
+                                            m_sessionId.c_str(), file_path);
+                        }
+
+                        char broadcast_args[512];
+                        switch_snprintf(broadcast_args, sizeof(broadcast_args),
+                                      "%s %s both",
+                                      m_sessionId.c_str(), file_path);
+
+                        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+                                        "(%s) Auto-playing buffered file: %s\n",
+                                        m_sessionId.c_str(), file_path);
+
+                        switch_stream_handle_t stream = { 0 };
+                        SWITCH_STANDARD_STREAM(stream);
+                        switch_status_t status = switch_api_execute("uuid_broadcast", broadcast_args, session, &stream);
+
+                        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+                                        "(%s) uuid_broadcast result: %d, output: %s\n",
+                                        m_sessionId.c_str(), status, stream.data ? (char*)stream.data : "NULL");
+
+                        switch_safe_free(stream.data);
+                    }
+
                     status = SWITCH_TRUE;
                 }
                 if (jsonAudio)
@@ -288,7 +599,31 @@ public:
     {
         if (!this->isConnected())
             return;
-        webSocket.sendBinary(ix::IXWebSocketSendData((char *)buffer, len));
+
+        // PIPECAT FIX: Wrap audio in protobuf format for Pipecat server
+        // Allocate buffer for protobuf frame (audio + ~50 bytes overhead)
+        size_t protobuf_max_size = len + 50;
+        uint8_t *protobuf_buffer = (uint8_t *)malloc(protobuf_max_size);
+        if (!protobuf_buffer) {
+            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+                "[mod_audio_stream] Failed to allocate protobuf buffer\n");
+            return;
+        }
+
+        // Build protobuf frame (8kHz mono - match working UniMRCP solution!)
+        size_t protobuf_len = build_audio_raw_frame(buffer, len, 8000, 1, protobuf_buffer);
+
+        // DEBUG: Log every 50th frame to confirm audio is being sent
+        static int frame_count = 0;
+        if (++frame_count % 50 == 0) {
+            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
+                "[mod_audio_stream] Sent frame #%d: %zu bytes raw -> %zu bytes protobuf\n",
+                frame_count, len, protobuf_len);
+        }
+
+        webSocket.sendBinary(ix::IXWebSocketSendData((char *)protobuf_buffer, protobuf_len));
+
+        free(protobuf_buffer);
     }
 
     void writeText(const char *text) override
@@ -319,6 +654,12 @@ private:
     const char *m_extra_headers;
     int m_playFile;
     std::unordered_set<std::string> m_Files;
+
+    // Frame buffering for reduced uuid_broadcast overhead
+    std::string m_frameBuffer;
+    int m_frameCount;
+    int m_bufferSize;  // Number of frames to buffer (5 frames = 200ms)
+    private_t *m_tech_pvt;  // back-pointer for playback ring buffer access
 };
 
 class TcpStreamer : public BaseStreamer
@@ -327,7 +668,8 @@ public:
     TcpStreamer(const char *uuid, const char *address, int port, const char *initialMeta,
                 bool globalTrace, bool suppressLog, responseHandler_t callback, int samplingRate, int channels)
         : m_sessionId(uuid), m_address(address), m_port(port), m_notify(callback), m_initial_meta(initialMeta),
-          m_global_trace(globalTrace), m_suppress_log(suppressLog), m_socket(-1), m_playFile(0), m_samplingRate(samplingRate), m_channels(channels)
+          m_global_trace(globalTrace), m_suppress_log(suppressLog), m_socket(-1), m_playFile(0), m_samplingRate(samplingRate), m_channels(channels),
+          m_frameBuffer(""), m_frameCount(0), m_bufferSize(5)
     {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "TcpStreamer: Initializing TCP connection to %s:%d\n", address, port);
 
@@ -414,6 +756,11 @@ public:
                     auto it = sampleRateMap.find(sampleRate);
                     fileType = (it != sampleRateMap.end()) ? it->second : "";
                 }
+                else if (0 == strcmp(jsAudioDataType, "pcmu"))
+                {
+                    // PCMU (G.711 μ-law) - native format for FreeSWITCH
+                    fileType = ".PCMU";
+                }
                 else if (0 == strcmp(jsAudioDataType, "wav"))
                 {
                     fileType = ".wav";
@@ -426,16 +773,47 @@ public:
 
                 if (jsonAudio && jsonAudio->valuestring != nullptr && !fileType.empty())
                 {
-                    char filePath[256];
                     std::string rawAudio = base64_decode(jsonAudio->valuestring);
-                    switch_snprintf(filePath, 256, "%s%s%s_%d.tmp%s", SWITCH_GLOBAL_dirs.temp_dir,
-                                    SWITCH_PATH_SEPARATOR, m_sessionId.c_str(), m_playFile++, fileType.c_str());
-                    std::ofstream fstream(filePath, std::ofstream::binary);
-                    fstream << rawAudio;
-                    fstream.close();
-                    m_Files.insert(filePath);
-                    jsonFile = cJSON_CreateString(filePath);
-                    cJSON_AddItemToObject(jsonData, "file", jsonFile);
+
+                    // BUFFERING: Accumulate frames before playback
+                    m_frameBuffer += rawAudio;
+                    m_frameCount++;
+
+                    // Only create file and play when buffer is full
+                    if (m_frameCount >= m_bufferSize)
+                    {
+                        char filePath[256];
+                        switch_snprintf(filePath, 256, "%s%s%s_%d.tmp%s", SWITCH_GLOBAL_dirs.temp_dir,
+                                        SWITCH_PATH_SEPARATOR, m_sessionId.c_str(), m_playFile++, fileType.c_str());
+                        std::ofstream fstream(filePath, std::ofstream::binary);
+
+                        // Write WAV header if fileType is .wav
+                        if (fileType == ".wav") {
+                            write_wav_header(fstream, sampleRate, 1, m_frameBuffer.size());
+                        }
+
+                        fstream << m_frameBuffer;
+                        fstream.close();
+                        m_Files.insert(filePath);
+                        jsonFile = cJSON_CreateString(filePath);
+                        cJSON_AddItemToObject(jsonData, "file", jsonFile);
+
+                        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+                                        "(%s) Buffered %d frames (%zu bytes) -> %s\n",
+                                        m_sessionId.c_str(), m_frameCount, m_frameBuffer.size(), filePath);
+
+                        // Reset buffer
+                        m_frameBuffer.clear();
+                        m_frameCount = 0;
+                    }
+                    else
+                    {
+                        // Still buffering, don't play yet
+                        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+                                        "(%s) Buffering frame %d/%d (%zu bytes total)\n",
+                                        m_sessionId.c_str(), m_frameCount, m_bufferSize, m_frameBuffer.size());
+                        status = SWITCH_TRUE;
+                    }
                 }
 
                 if (jsonFile)
@@ -444,6 +822,44 @@ public:
                     m_notify(session, EVENT_PLAY, jsonString);
                     message.assign(jsonString);
                     free(jsonString);
+
+                    // AUTO-PLAY: Trigger playback using uuid_broadcast
+                    if (session && jsonFile->valuestring != nullptr)
+                    {
+                        const char *file_path = jsonFile->valuestring;
+
+                        // LOG: File details before playing
+                        struct stat st;
+                        if (stat(file_path, &st) == 0) {
+                            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+                                            "(%s) >>> Playing buffered audio: %s (size: %ld bytes, %d frames)\n",
+                                            m_sessionId.c_str(), file_path, st.st_size, m_bufferSize);
+                        } else {
+                            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
+                                            "(%s) >>> File NOT FOUND: %s\n",
+                                            m_sessionId.c_str(), file_path);
+                        }
+
+                        char broadcast_args[512];
+                        switch_snprintf(broadcast_args, sizeof(broadcast_args),
+                                      "%s %s both",
+                                      m_sessionId.c_str(), file_path);
+
+                        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+                                        "(%s) Auto-playing buffered file: %s\n",
+                                        m_sessionId.c_str(), file_path);
+
+                        switch_stream_handle_t stream = { 0 };
+                        SWITCH_STANDARD_STREAM(stream);
+                        switch_status_t status = switch_api_execute("uuid_broadcast", broadcast_args, session, &stream);
+
+                        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
+                                        "(%s) uuid_broadcast result: %d, output: %s\n",
+                                        m_sessionId.c_str(), status, stream.data ? (char*)stream.data : "NULL");
+
+                        switch_safe_free(stream.data);
+                    }
+
                     status = SWITCH_TRUE;
                 }
                 if (jsonAudio)
@@ -596,6 +1012,11 @@ private:
     int m_socket;
     int m_samplingRate;
     int m_channels;
+
+    // Frame buffering for reduced uuid_broadcast overhead
+    std::string m_frameBuffer;
+    int m_frameCount;
+    int m_bufferSize;  // Number of frames to buffer (5 frames = 200ms)
 };
 
 namespace
@@ -676,11 +1097,12 @@ namespace
         else
         {
             switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "stream_data_init: initiate WS streamer\n");
-            auto *as = new AudioStreamer(tech_pvt->sessionId, address, responseHandler, deflate, heart_beat, metadata, globalTrace, suppressLog, extra_headers);
+            auto *as = new AudioStreamer(tech_pvt->sessionId, address, responseHandler, deflate, heart_beat, metadata, globalTrace, suppressLog, extra_headers, tech_pvt);
             tech_pvt->pAudioStreamer = static_cast<void *>(as);
         }
 
         switch_mutex_init(&tech_pvt->mutex, SWITCH_MUTEX_NESTED, pool);
+        switch_mutex_init(&tech_pvt->playbackMutex, SWITCH_MUTEX_NESTED, pool);
 
         try
         {
@@ -694,6 +1116,11 @@ namespace
             tech_pvt->data = (uint8_t *)switch_core_alloc(pool, adjSize);
             tech_pvt->buffer = (RingBuffer *)switch_core_alloc(pool, sizeof(RingBuffer));
             ringBufferInit(tech_pvt->buffer, tech_pvt->data, adjSize);
+
+            /* playback ring buffer for bot audio (output), 8kHz 16-bit PCM */
+            tech_pvt->playbackData = (uint8_t *)switch_core_alloc(pool, PLAYBACK_BUFFER_SIZE);
+            tech_pvt->playbackBuffer = (RingBuffer *)switch_core_alloc(pool, sizeof(RingBuffer));
+            ringBufferInit(tech_pvt->playbackBuffer, tech_pvt->playbackData, PLAYBACK_BUFFER_SIZE);
         }
         catch (std::exception &e)
         {
@@ -734,10 +1161,20 @@ namespace
             speex_resampler_destroy(tech_pvt->resampler);
             tech_pvt->resampler = nullptr;
         }
+        if (tech_pvt->playbackResampler)
+        {
+            speex_resampler_destroy(tech_pvt->playbackResampler);
+            tech_pvt->playbackResampler = nullptr;
+        }
         if (tech_pvt->mutex)
         {
             switch_mutex_destroy(tech_pvt->mutex);
             tech_pvt->mutex = nullptr;
+        }
+        if (tech_pvt->playbackMutex)
+        {
+            switch_mutex_destroy(tech_pvt->playbackMutex);
+            tech_pvt->playbackMutex = nullptr;
         }
         if (tech_pvt->pAudioStreamer)
         {
